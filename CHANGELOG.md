@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.1.0] - 2026-12-04
+
+- `psiphon init` creates `~/.config/psiphon/routing.jsonc` once (with `--replace`
+  backup) so the policy is editable and replaceable by the operator.
+- Routing policy is a JSONC `{ rules: [{ dst | iface }] }` list: order is the only
+  precedence, later entries win; `*` matches all, `!prefix` / `!iface` bypass the
+  tunnel via `goto` past the owned catch-all, so any other tool's ranges and
+  routes keep working. `170*` / `10.10.10.*` are prefix patterns, CIDR v4/v6 is
+  accepted, and `iface` prefixes are resolved from the kernel. No rank, table ID
+  or version field in user config.
+- The code stays agnostic: the shipped asset is empty; real policies live in the
+  `k-network` skill. Rules are compiled into reversible `ip rule` operations in
+  the existing root transaction and removed on disconnect (Ctrl-C, failure,
+  remote death).
+- Offline regressions cover JSONC comments, both documented cases, wildcard and
+  CIDR expansion, interface resolution, ordering and exact inverse rollback
+  (`make check`: 99 tests).
+
 ## [2.0.3] - 2026-10-24
 
 - Preserve existing directly connected Linux bridge IPv4 prefixes in the owned

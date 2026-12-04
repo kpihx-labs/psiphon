@@ -198,7 +198,9 @@ def connected(region: str, proxy: bool, interface: str | None, wait_s: float):
         offset = config.LOG_FILE.stat().st_size
         with Supervisor(native=not proxy) as owner:
             if uplink:
-                owner.request("configure", interface=uplink)
+                owner.request(
+                    "configure", interface=uplink, policy=routing.load_policy()
+                )
                 pid = owner.request(
                     "start",
                     binary=str(config.BINARY),
@@ -257,6 +259,28 @@ def setup() -> None:
     """Download and hash-verify the pinned official engine into XDG data."""
     engine.setup()
     console.print(f"Verified engine: {config.BINARY}", markup=False)
+
+
+@app.command()
+@boundary
+def init(
+    replace: bool = typer.Option(
+        False, "--replace", help="Replace an existing routing config after backup"
+    ),
+) -> None:
+    """Create ~/.config/psiphon/routing.jsonc once; edit it freely afterwards."""
+    path = config.ROUTING_FILE
+    if path.exists() and not replace:
+        console.print(f"Already configured: {path}")
+        return
+    if path.exists() and replace:
+        backup = config.STATE_DIR / "routing.jsonc.bak"
+        backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backup.write_text(path.read_text())
+        console.print(f"Previous config backed up: {backup}")
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.write_text(config.DEFAULT_ROUTING.read_text())
+    console.print(f"Routing policy initialized: {path}")
 
 
 @app.command()

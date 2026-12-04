@@ -211,6 +211,86 @@ def test_rollback_at_every_mutation_boundary(monkeypatch, failure):
     assert reversed_commands == [undo for _, undo in reversed(plan[:failure])]
 
 
+def test_jsonc_comments_are_stripped():
+    assert (
+        routing.strip_jsonc('// comment\n{"rules": []} // tail') == '\n{"rules": []} '
+    )
+
+
+def test_policy_order_last_entry_wins():
+    """Case 1: handle all, but the later !100.* jumps past the catch-all."""
+    adds = [
+        add
+        for add, _ in routing.policy_commands(
+            {"rules": [{"dst": "*"}, {"dst": "!100.*"}]}
+        )
+    ]
+    wildcard = next(c for c in adds if "0.0.0.0/0" in c)
+    excluded = next(c for c in adds if "100.0.0.0/8" in c)
+    assert "lookup" in wildcard and config.ROUTE_TABLE in wildcard
+    assert "goto" in excluded and str(routing.SKIP_PRIORITY) in excluded
+    assert int(wildcard[wildcard.index("priority") + 1]) > int(
+        excluded[excluded.index("priority") + 1]
+    )
+
+
+def test_policy_handles_only_declared_ranges(monkeypatch):
+    """Case 2: the catch-all skips the tunnel when a policy is declared."""
+    adds = [
+        add
+        for add, _ in routing.policy_commands(
+            {"rules": [{"dst": "170*"}, {"dst": "160*"}]}
+        )
+    ]
+    assert {c[c.index("to") + 1] for c in adds} == {"170.0.0.0/8", "160.0.0.0/8"}
+    assert all(config.ROUTE_TABLE in c for c in adds)
+    monkeypatch.setattr(Path, "read_text", lambda path: "1\n")
+    monkeypatch.setattr(routing, "run", lambda command: "")
+    monkeypatch.setattr(routing, "connected_bridge_routes", list)
+    owner = Mock()
+    routing.configure(owner, "eth0", policy={"rules": [{"dst": "170*"}]})
+    catch_all = [
+        call.args[0]
+        for call in owner.apply.call_args_list
+        if call.args[0][:6]
+        == ["ip", "-4", "rule", "add", "priority", config.TUN_PRIORITY]
+    ]
+    assert catch_all and "goto" in catch_all[0]
+
+
+def test_iface_rule_resolves_kernel_prefixes(monkeypatch):
+    """A device name is resolved from the kernel, never from a tool-specific table."""
+    monkeypatch.setattr(
+        routing,
+        "interface_prefixes",
+        lambda name: ["100.123.81.21/32", "10.10.10.0/24"],
+    )
+    adds = [
+        add
+        for add, _ in routing.policy_commands({"rules": [{"iface": "!any-interface"}]})
+    ]
+    assert len(adds) == 2
+    assert all("goto" in command for command in adds)
+    assert {c[c.index("to") + 1] for c in adds} == {"100.123.81.21/32", "10.10.10.0/24"}
+
+
+def test_every_policy_rule_is_reversible(monkeypatch):
+    policy = {"rules": [{"dst": "*"}, {"dst": "!100.*"}, {"iface": "!any-interface"}]}
+    monkeypatch.setattr(routing, "interface_prefixes", lambda name: ["10.0.0.0/8"])
+    for add, undo in routing.policy_commands(policy):
+        assert add[:3] == undo[:3]
+        assert add[3] == "add" and undo[3] == "del"
+        assert add[4:] == undo[4:]
+
+
+def test_load_policy_rejects_extra_fields(tmp_path, monkeypatch):
+    path = tmp_path / "routing.jsonc"
+    path.write_text('{"rules": [], "tables": {}}')
+    monkeypatch.setattr(config, "ROUTING_FILE", path)
+    with pytest.raises(ValueError, match="only 'rules'"):
+        routing.load_policy()
+
+
 def test_rollback_continues_and_reports_errors(monkeypatch):
     transaction = supervisor.Transaction()
     transaction.undo = [["undo1"], ["undo2"]]

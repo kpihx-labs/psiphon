@@ -131,6 +131,27 @@ engine inventory and real search results over both Unix IPC and TCP. iproute2
 omits the `scope` field in some filtered JSON results; the regression fixture
 uses this observed shape, not an assumed schema.
 
+### Routing policy — what Psiphon handles (JSONC)
+
+`psiphon init` creates `~/.config/psiphon/routing.jsonc` once and never overwrites
+it (`--replace` backs up the old file first). The file declares **only what
+Psiphon handles**; everything else bypasses the tunnel. It is plain JSONC:
+
+```jsonc
+// One destination per rule. Order is the ONLY precedence: lower entries win.
+// Handle everything except the tailnet — the later ! overrides the earlier *:
+{ "rules": [ { "dst": "*" }, { "dst": "!100.*" } ] }
+// Handle only 170* and 160* (anything else bypasses Psiphon):
+{ "rules": [ { "dst": "170*" }, { "dst": "160*" } ] }
+```
+
+`*` = all destinations, `!prefix` = exclude (bypass into the tailnet table),
+`170*` / `10.10.10.*` = prefix patterns. There is no rank, table or version field.
+The shipped asset is empty by design: the code stays agnostic, real policies are
+owned by the `k-network` skill and installed as config, never hardcoded here.
+Rules compile into reversible `ip rule` operations inside the existing root
+transaction and are removed on disconnect. With no rules, routing is unchanged.
+
 Each successful mutation has an inverse. The supervisor owns the engine and
 observes a private pipe: normal exit, startup failure, SIGTERM, Ctrl-C or controller
 SIGKILL closes it, stops/reaps the engine, and rolls back in reverse order. Cleanup

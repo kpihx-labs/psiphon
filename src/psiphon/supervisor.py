@@ -179,7 +179,7 @@ def worker(native: bool = False) -> int:
                     if uplink is not None:
                         raise RuntimeError("Network already configured")
                     selected = routing.preflight(request.get("interface"))
-                    routing.configure(transaction, selected, uid)
+                    routing.configure(transaction, selected, uid, request.get("policy"))
                     uplink = selected
                     result = uplink
                 elif request["op"] == "apply" and not native:

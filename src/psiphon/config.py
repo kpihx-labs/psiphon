@@ -35,6 +35,8 @@ def _xdg(name: str, fallback: str) -> Path:
 
 
 CONFIG_DIR = _xdg("XDG_CONFIG_HOME", ".config") / "psiphon"
+ROUTING_FILE = CONFIG_DIR / "routing.jsonc"
+DEFAULT_ROUTING = RESOURCES / "routing.jsonc"
 STATE_DIR = _xdg("XDG_STATE_HOME", ".local/state") / "psiphon"
 CACHE_DIR = _xdg("XDG_CACHE_HOME", ".cache") / "psiphon"
 ENGINE_DIR = _xdg("XDG_DATA_HOME", ".local/share") / "psiphon" / ENGINE_REVISION
@@ -70,8 +72,10 @@ TUN_MTU = 1500
 TRANSPARENT_DNS = "10.0.0.2"
 BYPASS_DNS = "8.8.8.8,8.8.4.4"
 ROUTE_TABLE = "18081"
-BYPASS_PRIORITY = "100"
+BYPASS_PRIORITY = "80"  # engine uplink escape, evaluated before user policy
 TUN_PRIORITY = "101"
+POLICY_BASE = 99  # first policy rule; later entries get lower pref
+POLICY_MIN = int(BYPASS_PRIORITY) + 1
 ROUTE_PROBE_IP = "1.1.1.1"
 
 # Measurement

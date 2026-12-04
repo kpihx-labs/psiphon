@@ -21,6 +21,164 @@ def active_route() -> dict[str, Any]:
     return routes[0]
 
 
+def strip_jsonc(text: str) -> str:
+    """Remove // comments outside strings; JSONC is the KπX config standard."""
+    lines = []
+    for line in text.splitlines():
+        out = []
+        quoted = False
+        escaped = False
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if escaped:
+                out.append(char)
+                escaped = False
+            elif char == "\\" and quoted:
+                out.append(char)
+                escaped = True
+            elif char == '"':
+                quoted = not quoted
+                out.append(char)
+            elif not quoted and char == "/" and line[index : index + 2] == "//":
+                break
+            else:
+                out.append(char)
+            index += 1
+        lines.append("".join(out))
+    return "\n".join(lines)
+
+
+SELECTOR_KEYS = ("dst", "iface")
+SKIP_PRIORITY = int(config.TUN_PRIORITY) + 1  # just past the owned catch-all
+
+
+def parse_dst(raw: str) -> tuple[list[str], bool]:
+    """'*' = all families; '!100.*' = bypass; globs and CIDR, v4 and v6."""
+    negate = raw.startswith("!")
+    value = raw.lstrip("!")
+    if not value:
+        raise ValueError(f"Invalid destination pattern: {raw}")
+    if value == "*":
+        return ["0.0.0.0/0", "::/0"], negate
+    if "/" in value or ":" in value:
+        return [str(ipaddress.ip_network(value, strict=False))], negate
+    octets = value.split(".")
+    fixed = 0
+    for index, part in enumerate(octets):
+        token = part.rstrip("*")
+        if token and (not token.isdigit() or int(token) > 255):
+            raise ValueError(f"Invalid destination pattern: {raw}")
+        if token:
+            fixed += 1
+        if part.endswith("*") or index == 3:
+            break
+    while len(octets) < 4:
+        octets.append("0")
+    normalized = ".".join(part.rstrip("*") or "0" for part in octets[:4])
+    return [
+        str(ipaddress.ip_network(f"{normalized}/{8 * fixed}", strict=False))
+    ], negate
+
+
+def interface_prefixes(name: str) -> list[str]:
+    """Resolve a device to its kernel routes/addresses; no tool-specific names."""
+    if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", name):
+        raise ValueError(f"Invalid interface name: {name}")
+    prefixes: set[str] = set()
+    for family in ("-4", "-6"):
+        for route in json.loads(
+            run(["ip", "-j", family, "route", "show", "table", "all", "dev", name])
+        ):
+            dst = route.get("dst")
+            if not dst or dst == "default":
+                continue
+            network = ipaddress.ip_network(dst, strict=False)
+            if network.prefixlen:
+                prefixes.add(str(network))
+        for address in json.loads(
+            run(["ip", "-j", family, "addr", "show", "dev", name])
+        ):
+            cidr = address.get("address")
+            if cidr:
+                prefixes.add(str(ipaddress.ip_network(cidr, strict=False)))
+    return sorted(prefixes)
+
+
+def load_policy() -> dict[str, Any]:
+    """Read { rules: [{ dst | iface }] }; order is the only precedence, last wins."""
+    path = (
+        config.ROUTING_FILE if config.ROUTING_FILE.exists() else config.DEFAULT_ROUTING
+    )
+    payload = json.loads(strip_jsonc(path.read_text()))
+    if not isinstance(payload, dict) or set(payload) != {"rules"}:
+        raise ValueError(f"Routing policy must contain only 'rules' in {path}")
+    rules = payload["rules"]
+    if not isinstance(rules, list):
+        raise TypeError("'rules' must be a list")
+    for rule in rules:
+        if not isinstance(rule, dict) or len(rule) != 1:
+            raise ValueError("Every rule must contain exactly one selector")
+        key, value = next(iter(rule.items()))
+        if key not in SELECTOR_KEYS or not isinstance(value, str) or not value:
+            raise ValueError(f"Unsupported selector: {key}")
+        if key == "dst":
+            parse_dst(value)
+        else:
+            raw = value.lstrip("!")
+            if not re.fullmatch(r"[a-zA-Z0-9_.-]{1,15}", raw):
+                raise ValueError(f"Invalid interface name: {value}")
+    return payload
+
+
+def policy_commands(policy: dict[str, Any]) -> list[tuple[list[str], list[str]]]:
+    """Compile ordered rules: later JSON entries get lower pref and win.
+
+    Handled destinations go into the owned tunnel table. Bypassed destinations
+    use `goto` over the owned catch-all, so every other tool's rule (tables,
+    interfaces, ranges) keeps working without this code knowing it exists.
+    """
+    commands: list[tuple[list[str], list[str]]] = []
+    for index, rule in enumerate(policy["rules"]):
+        pref = int(config.POLICY_BASE) - index
+        if pref <= 0:
+            raise ValueError("Too many rules for the reserved priority window")
+        key, raw = next(iter(rule.items()))
+        negate = raw.startswith("!")
+        if key == "dst":
+            prefixes, negate = parse_dst(raw)
+        else:
+            prefixes = interface_prefixes(raw.lstrip("!"))
+        action = (
+            ["goto", str(SKIP_PRIORITY)] if negate else ["lookup", config.ROUTE_TABLE]
+        )
+        for prefix in prefixes:
+            family = "-4" if ":" not in prefix else "-6"
+            selector = ["to", prefix]
+            add = [
+                "ip",
+                family,
+                "rule",
+                "add",
+                "priority",
+                str(pref),
+                *selector,
+                *action,
+            ]
+            undo = [
+                "ip",
+                family,
+                "rule",
+                "del",
+                "priority",
+                str(pref),
+                *selector,
+                *action,
+            ]
+            commands.append((add, undo))
+    return commands
+
+
 def table_routes(family: str) -> list[dict]:
     # Query by numeric ID directly: an rt_tables alias must not hide occupancy.
     result = subprocess.run(
@@ -63,10 +221,16 @@ def preflight(interface: str | None = None) -> str:
         raise RuntimeError("Bypass interface missing or reserved TUN already exists")
     for family in ("-4", "-6"):
         rules = json.loads(run(["ip", "-j", family, "rule", "show"]))
-        if any(
-            0 < int(rule.get("priority", 0)) <= int(config.TUN_PRIORITY)
-            for rule in rules
-        ):
+
+        def conflicting(rule: dict) -> bool:
+            priority = int(rule.get("priority", 0))
+            owned = (
+                priority in (int(config.BYPASS_PRIORITY), int(config.TUN_PRIORITY))
+                or config.POLICY_MIN <= priority <= config.POLICY_BASE
+            )
+            return 0 < priority <= int(config.TUN_PRIORITY) and not owned
+
+        if any(conflicting(rule) for rule in rules):
             raise RuntimeError(
                 "Conflicting early policy rules; refusing to bypass them"
             )
@@ -119,7 +283,10 @@ def connected_bridge_routes() -> list[dict]:
     return selected
 
 
-def configure(owner, uplink: str, uid: int | None = None) -> None:
+def configure(
+    owner, uplink: str, uid: int | None = None, policy: dict | None = None
+) -> None:
+    policy_rules = policy.get("rules", []) if policy else []
     tun = config.TUN_NAME
     owner.apply(
         [
@@ -186,10 +353,22 @@ def configure(owner, uplink: str, uid: int | None = None) -> None:
                 ["ip", family, "rule", "add", *bypass],
                 ["ip", family, "rule", "del", *bypass],
             )
-        rule = ["priority", config.TUN_PRIORITY, "lookup", config.ROUTE_TABLE]
+        # With a declared policy, IPv4 traffic not handled by an explicit rule
+        # must bypass the tunnel. goto lands just past this catch-all, where any
+        # other tool's rules and the main table decide. IPv6 stays unreachable.
+        action = (
+            ["goto", str(SKIP_PRIORITY)]
+            if family == "-4" and policy_rules
+            else ["lookup", config.ROUTE_TABLE]
+        )
+        rule = ["priority", config.TUN_PRIORITY, *action]
         owner.apply(
             ["ip", family, "rule", "add", *rule], ["ip", family, "rule", "del", *rule]
         )
+    # Ordered user policy: every entry is applied with an exact inverse, so a
+    # Ctrl-C / supervisor pipe EOF removes all of it during rollback.
+    for add, undo in policy_commands({"rules": policy_rules}):
+        owner.apply(add, undo)
     # Temporarily suppress other links' routing/search domains so ~. is exclusive.
     # Existing private names are deliberately sent through the VPN during use.
     domains = run(["resolvectl", "domain"])
