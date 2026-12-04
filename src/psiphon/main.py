@@ -7,7 +7,6 @@ import os
 import signal
 import socket
 import subprocess
-import sys
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -312,31 +311,42 @@ def doctor(
     )
 
 
-def _detach() -> None:
-    """Authenticate sudo here, then re-exec detached without --detach."""
-    import shutil
+def _detach(owner) -> None:
+    """Fork the already-connected process; keep the root supervisor alive.
 
-    sudo = shutil.which("sudo")
-    if sudo and os.geteuid() != 0:
-        subprocess.run([sudo, "-v"], check=True)  # prompt in the real terminal
+    No sudo is needed in the child: it inherits the authenticated supervisor
+    pipe. The parent prints the same CONNECTED line as normal, then exits.
+    """
+    child = os.fork()
+    if child != 0:
+        console.print(
+            f"Detached psiphon PID {child}; log: {config.STATE_DIR / 'detached.log'}. "
+            "Use 'psiphon disconnect' to stop."
+        )
+        os._exit(0)  # parent leaves the terminal; no cleanup, supervisor survives
+    os.setsid()
     log = config.STATE_DIR / "detached.log"
     log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    args = [arg for arg in sys.argv[1:] if arg not in ("-d", "--detach")]
-    environment = dict(os.environ, PSIPHON_DETACHED="1")
-    with log.open("ab") as stream:
-        process = subprocess.Popen(
-            [sys.argv[0], *args],
-            stdin=subprocess.DEVNULL,
-            stdout=stream,
-            stderr=subprocess.STDOUT,
-            env=environment,
-            start_new_session=True,
-            close_fds=True,
-        )
-    console.print(
-        f"Detached psiphon PID {process.pid}; log: {log}. Use 'psiphon disconnect' to stop."
+    fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    os.dup2(fd, 1)
+    os.dup2(fd, 2)
+    os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+    os.close(fd)
+    # Session file must point at this PID so `psiphon disconnect` finds us.
+    engine.atomic_write(
+        config.SESSION_FILE,
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "identity": process_identity(os.getpid()),
+                "mode": "detached",
+                "region": os.environ.get("PSIPHON_DETACH_REGION", ""),
+            }
+        ).encode(),
     )
-    raise typer.Exit()
+    while owner.request("poll") is None:
+        time.sleep(0.5)
+    raise RuntimeError("Engine exited; session rolled back")
 
 
 @app.command()
@@ -357,8 +367,6 @@ def connect(
     ),
 ) -> None:
     """Run a native packet tunnel until stopped; --detach backgrounds it."""
-    if detach:
-        _detach()
     region = region_code(region)
     if proxy and interface:
         raise typer.BadParameter("--interface is only meaningful in native TUN mode")
@@ -370,6 +378,9 @@ def connect(
             console.print(
                 f"HTTP {config.PROXY_HOST}:{config.HTTP_PROXY_PORT}; SOCKS {config.PROXY_HOST}:{config.SOCKS_PROXY_PORT}"
             )
+        if detach:
+            os.environ["PSIPHON_DETACH_REGION"] = region
+            _detach(owner)  # prints the real child PID and frees the terminal
         while owner.request("poll") is None:
             time.sleep(0.5)
         raise RuntimeError("Engine exited; session rolled back")
