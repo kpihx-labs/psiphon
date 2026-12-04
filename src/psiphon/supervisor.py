@@ -242,8 +242,10 @@ class Supervisor:
                     raise RuntimeError(
                         "Native networking needs sudo; proxy mode does not"
                     )
-                # Authenticate against the terminal, NEVER against the JSON pipe.
-                subprocess.run([sudo, "-v"], check=True)
+                # A detached session has no terminal: it uses the timestamp
+                # cached by the foreground `connect -d` call.
+                if not os.environ.get("PSIPHON_DETACHED"):
+                    subprocess.run([sudo, "-v"], check=True)
                 command = [sudo, "-n", "--", *command]
         self.process = subprocess.Popen(
             command,

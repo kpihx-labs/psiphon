@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.2] - 2026-12-04
+
+- Add `connect -d/--detach`: sudo is validated in the foreground, then the CLI
+  re-execs in a new session with logs and no terminal; `psiphon disconnect`
+  stops it. No systemd unit involved.
+- Offline checks: 99 tests.
+
 ## [2.1.1] - 2026-12-04
 
 - Fix live routing: `goto 102` exclusions were `[unresolved]` because no rule

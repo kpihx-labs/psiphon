@@ -1,6 +1,6 @@
 [project]
 name = "psiphon"
-version = "2.1.1"
+version = "2.1.2"
 description = "Foreground native Psiphon packet tunnel and explicit local proxy for Linux"
 readme = "README.md"
 license = "BUSL-1.1"

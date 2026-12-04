@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -311,6 +312,33 @@ def doctor(
     )
 
 
+def _detach() -> None:
+    """Authenticate sudo here, then re-exec detached without --detach."""
+    import shutil
+
+    sudo = shutil.which("sudo")
+    if sudo and os.geteuid() != 0:
+        subprocess.run([sudo, "-v"], check=True)  # prompt in the real terminal
+    log = config.STATE_DIR / "detached.log"
+    log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    args = [arg for arg in sys.argv[1:] if arg not in ("-d", "--detach")]
+    environment = dict(os.environ, PSIPHON_DETACHED="1")
+    with log.open("ab") as stream:
+        process = subprocess.Popen(
+            [sys.argv[0], *args],
+            stdin=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=subprocess.STDOUT,
+            env=environment,
+            start_new_session=True,
+            close_fds=True,
+        )
+    console.print(
+        f"Detached psiphon PID {process.pid}; log: {log}. Use 'psiphon disconnect' to stop."
+    )
+    raise typer.Exit()
+
+
 @app.command()
 @boundary
 def connect(
@@ -324,8 +352,13 @@ def connect(
         None, "--interface", "-i", help="Physical bypass interface"
     ),
     wait_s: float = typer.Option(config.CONNECT_WAIT_S, "--wait", "-w", min=1, max=300),
+    detach: bool = typer.Option(
+        False, "--detach", "-d", help="Background the tunnel and free the terminal"
+    ),
 ) -> None:
-    """Run a foreground native packet tunnel until Ctrl-C (or explicit proxy)."""
+    """Run a native packet tunnel until stopped; --detach backgrounds it."""
+    if detach:
+        _detach()
     region = region_code(region)
     if proxy and interface:
         raise typer.BadParameter("--interface is only meaningful in native TUN mode")
