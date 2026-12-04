@@ -139,6 +139,37 @@ def policy_commands(policy: dict[str, Any]) -> list[tuple[list[str], list[str]]]
     interfaces, ranges) keeps working without this code knowing it exists.
     """
     commands: list[tuple[list[str], list[str]]] = []
+    if policy["rules"]:
+        # goto needs an existing rule at its target priority: without this
+        # anchor the jump is [unresolved] and skipped. suppress_prefixlength 0
+        # ignores the uplink default, then lets the kernel continue to other
+        # tools' rules (Tailscale, Docker, ...) — fully tool-agnostic.
+        for family in ("-4", "-6"):
+            anchor = [
+                "ip",
+                family,
+                "rule",
+                "add",
+                "priority",
+                str(SKIP_PRIORITY),
+                "lookup",
+                "main",
+                "suppress_prefixlength",
+                "0",
+            ]
+            undo = [
+                "ip",
+                family,
+                "rule",
+                "del",
+                "priority",
+                str(SKIP_PRIORITY),
+                "lookup",
+                "main",
+                "suppress_prefixlength",
+                "0",
+            ]
+            commands.append((anchor, undo))
     for index, rule in enumerate(policy["rules"]):
         pref = int(config.POLICY_BASE) - index
         if pref <= 0:

@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.1.1] - 2026-12-04
+
+- Fix live routing: `goto 102` exclusions were `[unresolved]` because no rule
+  existed at the target priority, so tailnet traffic fell back into the tunnel.
+  An owned anchor rule at that priority now lets the kernel continue to other
+  tools' rules (verified: `ip route get` → `tailscale0 table 52`, SSH to PVE OK).
+- Offline regressions updated for the anchor; `make check`: 99 tests.
+
 ## [2.1.0] - 2026-12-04
 
 - `psiphon init` creates `~/.config/psiphon/routing.jsonc` once (with `--replace`

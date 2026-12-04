@@ -242,8 +242,11 @@ def test_policy_handles_only_declared_ranges(monkeypatch):
             {"rules": [{"dst": "170*"}, {"dst": "160*"}]}
         )
     ]
-    assert {c[c.index("to") + 1] for c in adds} == {"170.0.0.0/8", "160.0.0.0/8"}
-    assert all(config.ROUTE_TABLE in c for c in adds)
+    assert {c[c.index("to") + 1] for c in adds if "to" in c} == {
+        "170.0.0.0/8",
+        "160.0.0.0/8",
+    }
+    assert any(config.ROUTE_TABLE in c for c in adds)
     monkeypatch.setattr(Path, "read_text", lambda path: "1\n")
     monkeypatch.setattr(routing, "run", lambda command: "")
     monkeypatch.setattr(routing, "connected_bridge_routes", list)
@@ -269,9 +272,13 @@ def test_iface_rule_resolves_kernel_prefixes(monkeypatch):
         add
         for add, _ in routing.policy_commands({"rules": [{"iface": "!any-interface"}]})
     ]
-    assert len(adds) == 2
-    assert all("goto" in command for command in adds)
-    assert {c[c.index("to") + 1] for c in adds} == {"100.123.81.21/32", "10.10.10.0/24"}
+    assert len(adds) == 4  # two anchors + two excluded prefixes
+    assert any("suppress_prefixlength" in c for c in adds)
+    assert any("goto" in c for c in adds)
+    assert {c[c.index("to") + 1] for c in adds if "to" in c} == {
+        "100.123.81.21/32",
+        "10.10.10.0/24",
+    }
 
 
 def test_every_policy_rule_is_reversible(monkeypatch):
